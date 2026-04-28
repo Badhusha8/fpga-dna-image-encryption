@@ -1,132 +1,153 @@
 // ============================================================
-// Module: fsm_control
-// Description: FSM coordinating the encryption pipeline.
-//              States: IDLE -> LOAD -> ENCRYPT -> OUTPUT -> DONE
-//              Controls line buffer read enable and pipeline flow.
+// Module: top
+// Description: Top-level module integrating AXI4-Stream
+//              interfaces, line buffer, FSM control, DNA encoder,
+//              XOR encrypt/decrypt pipeline.
+//              Target: Zynq-7000 PL (Programmable Logic)
 // Author: Ibrahim Badhusha M H
 // Project: FPGA-Based Secure Transmission of Biomedical Images
 // ============================================================
 
-module fsm_control #(
+module top #(
     parameter IMG_WIDTH  = 512,
-    parameter IMG_HEIGHT = 512,
-    parameter MODE_ENC   = 1'b0,    // 0 = encrypt, 1 = decrypt
-    parameter MODE_DEC   = 1'b1
+    parameter IMG_HEIGHT = 512
 )(
     input  wire        clk,
     input  wire        rst_n,
-    input  wire        start,           // pulse to begin processing
-    input  wire        mode,            // 0=encrypt, 1=decrypt
-    input  wire        buf_empty,       // line buffer empty flag
-    input  wire [2:0]  line_count,      // complete rows in buffer
-    input  wire        axis_s_tvalid,   // AXI slave has data
-    input  wire        axis_m_tready,   // AXI master ready
+    input  wire        start,
+    input  wire        mode,        // 0 = encrypt, 1 = decrypt
 
-    output reg         buf_rd_en,       // line buffer read enable
-    output reg         enc_valid,       // signal to encryption pipeline
-    output reg         dec_valid,       // signal to decryption pipeline
-    output reg         processing,      // system busy flag
-    output reg         done             // processing complete
+    // AXI4-Stream Slave (pixel data IN from DMA)
+    input  wire [7:0]  s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    output wire        s_axis_tready,
+
+    // AXI4-Stream Master (encrypted/decrypted data OUT to DMA)
+    output wire [31:0] m_axis_tdata,
+    output wire        m_axis_tvalid,
+    input  wire        m_axis_tready,
+
+    // Status
+    output wire        processing,
+    output wire        done
 );
 
-    // FSM state encoding
-    localparam IDLE    = 3'd0;
-    localparam LOAD    = 3'd1;
-    localparam ENCRYPT = 3'd2;
-    localparam OUTPUT  = 3'd3;
-    localparam DONE    = 3'd4;
+    // -----------------------------------------------------------
+    // Internal wires
+    // -----------------------------------------------------------
 
-    reg [2:0] state, next_state;
+    // Line buffer
+    wire        buf_wr_en;
+    wire        buf_rd_en;
+    wire [7:0]  buf_rd_data;
+    wire        buf_rd_valid;
+    wire        buf_full;
+    wire        buf_empty;
+    wire [2:0]  line_count;
 
-    // Pixel counter
-    reg [19:0] pixel_count;   // 512*512 = 262144 pixels max
-    localparam TOTAL_PIXELS = IMG_WIDTH * IMG_HEIGHT;
+    // DNA encoder output
+    wire [31:0] dna_encoded;
+    wire        dna_valid;
 
-    // State register
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n)
-            state <= IDLE;
-        else
-            state <= next_state;
-    end
+    // Encrypt output
+    wire [31:0] enc_out;
+    wire        enc_valid_out;
 
-    // Next state logic
-    always @(*) begin
-        next_state = state;
-        case (state)
-            IDLE:
-                if (start)
-                    next_state = LOAD;
+    // Decrypt output
+    wire [7:0]  dec_pixel_out;
+    wire        dec_valid_out;
 
-            LOAD:
-                // Wait until at least 1 row is buffered
-                if (line_count >= 1)
-                    next_state = ENCRYPT;
+    // FSM control signals
+    wire        fsm_buf_rd_en;
+    wire        fsm_enc_valid;
+    wire        fsm_dec_valid;
 
-            ENCRYPT:
-                if (pixel_count >= TOTAL_PIXELS - 1)
-                    next_state = OUTPUT;
+    // -----------------------------------------------------------
+    // AXI4-Stream Slave — accept pixels when buffer not full
+    // -----------------------------------------------------------
+    assign s_axis_tready = !buf_full;
+    assign buf_wr_en     = s_axis_tvalid && s_axis_tready;
 
-            OUTPUT:
-                if (axis_m_tready)
-                    next_state = DONE;
+    // -----------------------------------------------------------
+    // Line Buffer — 4 rows x 512 pixels
+    // -----------------------------------------------------------
+    line_buffer #(
+        .IMG_WIDTH  (IMG_WIDTH),
+        .NUM_LINES  (4),
+        .DATA_WIDTH (8)
+    ) u_line_buffer (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .wr_en      (buf_wr_en),
+        .wr_data    (s_axis_tdata),
+        .rd_en      (fsm_buf_rd_en),
+        .rd_data    (buf_rd_data),
+        .rd_valid   (buf_rd_valid),
+        .full       (buf_full),
+        .empty      (buf_empty),
+        .line_count (line_count)
+    );
 
-            DONE:
-                next_state = IDLE;
+    // -----------------------------------------------------------
+    // FSM Control
+    // -----------------------------------------------------------
+    fsm_control #(
+        .IMG_WIDTH  (IMG_WIDTH),
+        .IMG_HEIGHT (IMG_HEIGHT)
+    ) u_fsm (
+        .clk          (clk),
+        .rst_n        (rst_n),
+        .start        (start),
+        .mode         (mode),
+        .buf_empty    (buf_empty),
+        .line_count   (line_count),
+        .axis_s_tvalid(s_axis_tvalid),
+        .axis_m_tready(m_axis_tready),
+        .buf_rd_en    (fsm_buf_rd_en),
+        .enc_valid    (fsm_enc_valid),
+        .dec_valid    (fsm_dec_valid),
+        .processing   (processing),
+        .done         (done)
+    );
 
-            default:
-                next_state = IDLE;
-        endcase
-    end
+    // -----------------------------------------------------------
+    // ENCRYPT PATH: DNA Encoder -> XOR Encrypt
+    // -----------------------------------------------------------
+    dna_encoder u_dna_enc (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .valid_in  (buf_rd_valid && (mode == 1'b0)),
+        .pixel_in  (buf_rd_data),
+        .valid_out (dna_valid),
+        .dna_out   (dna_encoded)
+    );
 
-    // Output logic and pixel counter
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            buf_rd_en   <= 1'b0;
-            enc_valid   <= 1'b0;
-            dec_valid   <= 1'b0;
-            processing  <= 1'b0;
-            done        <= 1'b0;
-            pixel_count <= 0;
-        end else begin
-            // Default outputs
-            buf_rd_en  <= 1'b0;
-            enc_valid  <= 1'b0;
-            dec_valid  <= 1'b0;
-            done       <= 1'b0;
+    xor_encrypt u_xor_enc (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .valid_in  (dna_valid),
+        .dna_in    (dna_encoded),
+        .valid_out (enc_valid_out),
+        .enc_out   (enc_out)
+    );
 
-            case (state)
-                IDLE: begin
-                    processing  <= 1'b0;
-                    pixel_count <= 0;
-                end
+    // -----------------------------------------------------------
+    // DECRYPT PATH: XOR Decrypt (reverse pipeline)
+    // -----------------------------------------------------------
+    xor_decrypt u_xor_dec (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .valid_in  (buf_rd_valid && (mode == 1'b1)),
+        .enc_in    ({buf_rd_data, 24'h0}),  // decrypt mode: 8-bit in, padded
+        .valid_out (dec_valid_out),
+        .pixel_out (dec_pixel_out)
+    );
 
-                LOAD: begin
-                    processing <= 1'b1;
-                end
-
-                ENCRYPT: begin
-                    if (!buf_empty) begin
-                        buf_rd_en <= 1'b1;
-                        if (mode == MODE_ENC)
-                            enc_valid <= 1'b1;
-                        else
-                            dec_valid <= 1'b1;
-                        pixel_count <= pixel_count + 1;
-                    end
-                end
-
-                OUTPUT: begin
-                    // Pipeline draining — valid signals handled upstream
-                end
-
-                DONE: begin
-                    done       <= 1'b1;
-                    processing <= 1'b0;
-                end
-            endcase
-        end
-    end
+    // -----------------------------------------------------------
+    // AXI4-Stream Master output mux (encrypt or decrypt result)
+    // -----------------------------------------------------------
+    assign m_axis_tdata  = (mode == 1'b0) ? enc_out :
+                                             {24'h0, dec_pixel_out};
+    assign m_axis_tvalid = (mode == 1'b0) ? enc_valid_out : dec_valid_out;
 
 endmodule
-
